@@ -1,39 +1,78 @@
-/*
- * BRAKES · position size, stop and take‑profit.
- * The size is set to 10 % of the current equity (assumed to be provided by the caller).
- * Stop‑loss is 0.5 % of the entry price, take‑profit 1.0 % or when the EMA reverses.
- * A daily loss limit is enforced by the caller; this module only returns the
- * trade parameters.
- */
 import type { Snapshot } from "./racer.js";
 import type { Signal } from "./signal.js";
+import type { Regime } from "./regime.js";
 
-/**
- * Calculate a simple 5‑period ATR to gauge volatility.
- * ATR is the average of the absolute difference between high and low of the last 5 candles.
- */
-function atr5(candles: Snapshot["candles"]): number {
-  const len = Math.min(5, candles.length);
-  if (len === 0) return 0;
-  const sum = candles.slice(-len).reduce((acc, c) => acc + Math.abs(c.h - c.l), 0);
-  return sum / len;
+function atr(
+  candles: Snapshot["candles"],
+  period = 20
+): number {
+  if (candles.length < period + 1) return 0;
+
+  let sum = 0;
+
+  for (let i = candles.length - period; i < candles.length; i++) {
+    const current = candles[i];
+    const previous = candles[i - 1];
+
+    const tr = Math.max(
+      current.h - current.l,
+      Math.abs(current.h - previous.c),
+      Math.abs(current.l - previous.c)
+    );
+
+    sum += tr;
+  }
+
+  return sum / period;
 }
 
-/**
- * Return trade size, stop and take‑profit.
- * size is expressed as a fraction of equity (e.g. 0.1 for 10 %).
- * stop and take are absolute prices.
- */
-export function sizeAndStops(snap: Snapshot, sig: Signal): { size: number; stop: number; take: number } {
-  const last = snap.candles[snap.candles.length - 1].c;
-  const dir = sig.bias === "long" ? 1 : -1;
+export function sizeAndStops(
+  snap: Snapshot,
+  sig: Signal,
+  regime: Regime
+): { size: number; stop: number; take: number } {
+  const candles = snap.candles;
 
-  // 0.5 % stop, 1.0 % take‑profit
-  const stop = last * (1 - 0.005 * dir);
-  const take = last * (1 + 0.010 * dir);
+  if (candles.length < 21) {
+    return { size: 0, stop: 0, take: 0 };
+  }
 
-  // Size is 10 % of equity; the caller must supply equity to compute the actual amount.
-  const size = 0.10; // placeholder – multiply by equity outside this function
+  const lastClose = candles[candles.length - 1].c;
+  const atrValue = atr(candles);
+
+  if (
+    !Number.isFinite(lastClose) ||
+    lastClose <= 0 ||
+    !Number.isFinite(atrValue) ||
+    atrValue <= 0
+  ) {
+    return { size: 0, stop: lastClose, take: lastClose };
+  }
+
+  const baseSize = 0.18 + sig.strength * 0.35;
+
+  let volatilityFactor = 1;
+
+  if (regime === "volatile") volatilityFactor = 0.55;
+  else if (regime === "ranging") volatilityFactor = 0.80;
+  else if (regime === "unknown") volatilityFactor = 0.65;
+
+  const atrPct = atrValue / lastClose;
+
+  if (atrPct >= 0.02) volatilityFactor *= 0.75;
+
+  const size = Math.max(
+    0,
+    Math.min(0.60, baseSize * volatilityFactor)
+  );
+
+  const direction = sig.bias === "long" ? 1 : -1;
+
+  const stopDistance = atrValue * 1.5;
+  const takeDistance = atrValue * 2;
+
+  const stop = lastClose - direction * stopDistance;
+  const take = lastClose + direction * takeDistance;
 
   return { size, stop, take };
 }
